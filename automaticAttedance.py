@@ -10,6 +10,8 @@ import datetime
 import time
 import tkinter.ttk as tkk
 import tkinter.font as font
+import checkpoint_attendance  # NEW: Import checkpoint system
+# from improved_face_recognition import ImprovedFaceRecognizer  # NEW: Improved face recognition
 
 haarcasecade_path = "haarcascade_frontalface_default.xml"
 trainimagelabel_path = (
@@ -33,16 +35,56 @@ def subjectChoose(text_to_speech):
             text_to_speech(t)
         else:
             try:
-                # Validate recognizer availability and load model
-                if not hasattr(cv2, "face") or not hasattr(cv2.face, "LBPHFaceRecognizer_create"):
-                    text_to_speech("Face recognizer not available. Please install opencv-contrib-python.")
+                # Validate recognizer availability and load model. If missing,
+                # fall back to saving a raw image (no roll-number recognition).
+                recognizer = None
+                recognizer_available = hasattr(cv2, "face") and hasattr(cv2.face, "LBPHFaceRecognizer_create")
+                if recognizer_available:
+                    try:
+                        recognizer = cv2.face.LBPHFaceRecognizer_create()
+                    except Exception:
+                        recognizer = None
+                        recognizer_available = False
+                if not recognizer_available:
+                    # Fallback: inform user, capture a single frame and save it to Reports
+                    text_to_speech("Face recognizer not available. Saving a raw image instead.")
+                    # Attempt to open camera if not already opened below
+                    cam = None
+                    for src, api in [(0, cv2.CAP_DSHOW), (0, None), (1, cv2.CAP_DSHOW), (1, None)]:
+                        tmp = cv2.VideoCapture(src, api) if api is not None else cv2.VideoCapture(src)
+                        if tmp.isOpened():
+                            cam = tmp
+                            break
+                    if cam is None or not cam.isOpened():
+                        text_to_speech("Unable to access camera for fallback capture.")
+                        return
+                    # warm camera
+                    for _ in range(5):
+                        ret, frame = cam.read()
+                    ret, frame = cam.read()
+                    reports_dir = os.path.join("Attendance", "Reports")
+                    os.makedirs(reports_dir, exist_ok=True)
+                    ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                    filename = os.path.join(reports_dir, f"report_{ts}.jpg")
+                    if ret and frame is not None:
+                        cv2.imwrite(filename, frame)
+                        text_to_speech(f"Saved image to {filename}")
+                    try:
+                        cam.release()
+                        cv2.destroyAllWindows()
+                    except Exception:
+                        pass
                     return
-                recognizer = cv2.face.LBPHFaceRecognizer_create()
                 if not os.path.exists(trainimagelabel_path):
                     text_to_speech("Model not found, please train the model first.")
                     return
                 try:
-                    recognizer.read(trainimagelabel_path)
+                    if recognizer is not None:
+                        recognizer.read(trainimagelabel_path)
+                    else:
+                        # recognizer missing already handled above, but keep defensive
+                        text_to_speech("Recognizer missing at load time.")
+                        return
                 except Exception:
                     text_to_speech("Failed to load the model. Please retrain.")
                     return
@@ -50,8 +92,41 @@ def subjectChoose(text_to_speech):
                 if facecasCade.empty():
                     text_to_speech("Failed to load face cascade.")
                     return
-                df_raw = pd.read_csv(studentdetail_path, header=None, names=["Enrollment", "Name"], dtype={"Enrollment": int, "Name": str})
+                # Read student details more defensively: read as strings, strip/clean,
+                # coerce enrollment to numeric and drop invalid rows.
+                try:
+                    df_raw = pd.read_csv(studentdetail_path, header=None, names=["Enrollment", "Name"], dtype=str, skip_blank_lines=True)
+                except Exception:
+                    text_to_speech("Unable to read student details file. Please check StudentDetails/studentdetails.csv")
+                    return
+
+                # Normalize and clean Enrollment column
+                df_raw["Enrollment"] = df_raw["Enrollment"].astype(str).str.strip()
+                # Remove any non-digit characters that might be present
+                df_raw["Enrollment"] = df_raw["Enrollment"].str.replace(r"\D+", "", regex=True)
+
+                # Convert to numeric, drop rows that cannot be converted
+                df_raw["Enrollment"] = pd.to_numeric(df_raw["Enrollment"], errors="coerce")
+                df_raw = df_raw.dropna(subset=["Enrollment"])  # drop invalid enrollments
+                if df_raw.empty:
+                    text_to_speech("No valid student details found. Please register students first and retrain the model.")
+                    return
+
+                df_raw["Enrollment"] = df_raw["Enrollment"].astype(int)
                 df = df_raw.drop_duplicates(subset=["Enrollment"], keep="last")
+                
+                # Initialize improved face recognizer
+                try:
+                    face_recognizer = ImprovedFaceRecognizer(
+                        haarcasecade_path,
+                        trainimagelabel_path,
+                        studentdetail_path
+                    )
+                    text_to_speech("Advanced face recognition system activated.")
+                except Exception as e:
+                    text_to_speech(f"Failed to initialize improved recognizer: {str(e)}")
+                    return
+                
                 # Open camera (Windows-friendly with fallbacks)
                 cam = None
                 for src, api in [(0, cv2.CAP_DSHOW), (0, None), (1, cv2.CAP_DSHOW), (1, None)]:
@@ -66,37 +141,125 @@ def subjectChoose(text_to_speech):
                     Notifica.configure(text="Camera started. Press ESC to stop.")
                 except Exception:
                     pass
-                font = cv2.FONT_HERSHEY_SIMPLEX
-                col_names = ["Enrollment", "Name"]
-                attendance = pd.DataFrame(columns=col_names)
+                
+                # Use improved face recognition for attendance
+                # Collect detection statistics per enrollment id during the capture window
+                detection_stats = {}  # enrollment -> {'count', 'total_conf', 'min_conf', 'max_conf', 'first_seen'}
+                frame_count = 0
+                now = time.time()
+                future = now + 20
+                
                 while True:
-                    ret, im = cam.read()
-                    if not ret or im is None:
+                    ret, frame = cam.read()
+                    if not ret or frame is None:
                         continue
-                    gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
-                    faces = facecasCade.detectMultiScale(gray, 1.2, 5)
-                    for (x, y, w, h) in faces:
-                        Id, conf = recognizer.predict(gray[y : y + h, x : x + w])
-                        if conf < 70:
-                            name_values = df.loc[df["Enrollment"] == Id]["Name"].values
-                            display_name = str(name_values[0]) if len(name_values) > 0 else "Unknown"
-                            tt = f"{Id}-{display_name}"
-                            attendance.loc[len(attendance)] = [Id, display_name]
-                            cv2.rectangle(im, (x, y), (x + w, y + h), (0, 260, 0), 4)
-                            cv2.putText(im, str(tt), (x + h, y), font, 1, (255, 255, 0,), 4)
+                    
+                    frame_count += 1
+                    
+                    # Process frame with improved recognizer
+                    recognized, detections = face_recognizer.process_frame(frame)
+                    
+                    # Draw results on frame
+                    frame = face_recognizer.draw_results(frame, recognized)
+                    
+                    # Collect detection statistics (do not mark attendance immediately)
+                    for detection in detections:
+                        if detection['id'] is None:
+                            continue
+                        rid = int(detection['id'])
+                        conf = float(detection.get('confidence', 999.0) or 999.0)
+                        stat = detection_stats.get(rid)
+                        # capture last seen ROI for diagnostics
+                        x, y, w, h = detection['box']
+                        roi_color = frame[y:y+h, x:x+w].copy() if frame is not None else None
+
+                        if stat is None:
+                            detection_stats[rid] = {
+                                'count': 1,
+                                'total_conf': conf,
+                                'min_conf': conf,
+                                'max_conf': conf,
+                                'first_seen': time.time(),
+                                'last_roi': roi_color,
+                            }
                         else:
-                            Id = "Unknown"
-                            tt = str(Id)
-                            cv2.rectangle(im, (x, y), (x + w, y + h), (0, 25, 255), 7)
-                            cv2.putText(im, str(tt), (x + h, y), font, 1, (0, 25, 255), 4)
+                            stat['count'] += 1
+                            stat['total_conf'] += conf
+                            stat['min_conf'] = min(stat['min_conf'], conf)
+                            stat['max_conf'] = max(stat['max_conf'], conf)
+                            stat['last_roi'] = roi_color
+
+                        # Save medium/low-confidence samples for offline diagnosis
+                        try:
+                            # Log unknown/uncertain faces (high confidence values indicate poor match)
+                            if conf >= face_recognizer.PRIMARY_THRESHOLD:
+                                logs_dir = os.path.join('logs', 'unknown_faces')
+                                os.makedirs(logs_dir, exist_ok=True)
+                                tsstr = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+                                fname = os.path.join(logs_dir, f"unknown_{tsstr}_{int(conf)}.jpg")
+                                if roi_color is not None:
+                                    cv2.imwrite(fname, roi_color)
+                        except Exception:
+                            pass
+                    
                     if time.time() > future:
                         break
-                    cv2.imshow("Filling Attendance...", im)
+                    
+                    cv2.imshow("Advanced Attendance Recognition", frame)
                     key = cv2.waitKey(30) & 0xFF
                     if key == 27:
                         break
+                
+                # NEW: Use checkpoint system instead of simple binary attendance
                 ts = time.time()
                 date = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                
+                # Decide which detected enrollments are valid for attendance
+                # CRITICAL: Only accept enrollments that exist in the student database
+                recognized_ids = set()
+                valid_enrollments = set(df["Enrollment"].astype(int).values)
+                MIN_DETECTIONS_FOR_UNCERTAIN = 20
+                
+                for rid, s in detection_stats.items():
+                    # VALIDATION: Skip if enrollment ID doesn't exist in database
+                    if rid not in valid_enrollments:
+                        print(f"⚠️ Skipping unknown enrollment {rid} (not in database)")
+                        continue
+                    
+                    avg_conf = s['total_conf'] / s['count'] if s['count'] > 0 else 999.0
+                    # Accept immediately if any very-high confidence detection happened
+                    if s['min_conf'] < face_recognizer.PRIMARY_THRESHOLD:
+                        recognized_ids.add(rid)
+                        print(f"✅ Accepted {rid} with high confidence (min: {s['min_conf']:.1f})")
+                    # Accept sustained medium-confidence detections
+                    elif s['count'] >= MIN_DETECTIONS_FOR_UNCERTAIN and avg_conf < face_recognizer.SECONDARY_THRESHOLD:
+                        recognized_ids.add(rid)
+                        print(f"✅ Accepted {rid} with sustained detections (avg: {avg_conf:.1f}, count: {s['count']})")
+                    else:
+                        # Skip low evidence detections (reduce false positives)
+                        print(f"❌ Rejected {rid} - insufficient confidence (min: {s['min_conf']:.1f}, avg: {avg_conf:.1f}, count: {s['count']})")
+                        pass
+
+                marked_students = set()
+                    
+
+                # For each recognized student, add checkpoint mark
+                for rid in sorted(recognized_ids):
+                    name_values = df.loc[df["Enrollment"] == int(rid)]["Name"].values
+                    display_name = str(name_values[0]) if len(name_values) > 0 else "Unknown"
+                    # Get next available checkpoint (1-7) and mark it
+                    checkpoint_num = checkpoint_attendance.get_next_checkpoint(int(rid), date)
+                    if checkpoint_num is not None:
+                        checkpoint_attendance.add_student_checkpoint(int(rid), display_name, checkpoint_num, date)
+                
+                # Also save old format for backward compatibility
+                col_names = ["Enrollment", "Name"]
+                attendance = pd.DataFrame(columns=col_names)
+                for rid in sorted(recognized_ids):
+                    name_values = df.loc[df["Enrollment"] == int(rid)]["Name"].values
+                    display_name = str(name_values[0]) if len(name_values) > 0 else "Unknown"
+                    attendance.loc[len(attendance)] = [int(rid), display_name]
+                
                 timeStamp = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
                 attendance[date] = 1
                 Hour, Minute, Second = timeStamp.split(":")
@@ -116,7 +279,9 @@ def subjectChoose(text_to_speech):
                     + Second
                     + ".csv"
                 )
-                attendance = attendance.drop_duplicates(["Enrollment"], keep="first")
+                # FIXED: Keep all recognized people, don't drop duplicates (each person is unique by enrollment)
+                # attendance = attendance.drop_duplicates(["Enrollment"], keep="first")  # REMOVED
+                print(f"✅ Recording {len(attendance)} recognized students:")
                 print(attendance)
                 attendance.to_csv(fileName, index=False)
                 m = f"Attendance Filled Successfully for {sub}"
@@ -322,7 +487,7 @@ def subjectChoose(text_to_speech):
     # Instructions
     instruction_label = tk.Label(
         content_card,
-        text="Enter the subject name to start automated face recognition attendance",
+        text="Attendence is turned on",
         bg=BG_CARD,
         fg=FG_SECONDARY,
         font=("Segoe UI", 14),
